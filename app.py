@@ -2,12 +2,49 @@ import io
 import os
 import time
 import glob
+import uuid
 import tempfile
-import streamlit as st
 from concurrent.futures import ThreadPoolExecutor, Future
 
+import streamlit as st
+from streamlit.runtime.scriptrunner import get_script_run_ctx
 import whisper
 import ffmpeg  # 需已安裝 ffmpeg/ffprobe
+
+# ==============================
+# 自動關閉（最佳版）：最後一個分頁關閉 → 直接結束程式（CMD 也會關）
+# ==============================
+@st.cache_resource(show_spinner=False)
+def _active_sessions():
+    # 這是跨分頁共享的集合（process 內共用）
+    return set()
+
+def _register_session():
+    ctx = get_script_run_ctx()
+    if ctx is None:
+        return
+    sid = ctx.session_id
+    sessions = _active_sessions()
+    sessions.add(sid)
+
+    # 當這個分頁的 Script 結束時（分頁關、重整、連線中斷）會呼叫
+    def _on_exit():
+        sessions.discard(sid)
+        if not sessions:  # 沒有任何分頁存活 → 關閉整個伺服器（CMD 同步關）
+            os._exit(0)
+
+    # 在 1.50 可用；若未來版本移除，try/except 保險
+    try:
+        ctx.on_script_exit(_on_exit)
+    except Exception:
+        pass
+
+# 註冊目前這個分頁
+_register_session()
+
+# ==============================
+# 你的原本 App（UI/轉錄）
+# ==============================
 
 st.set_page_config(page_title="Whisper 逐字稿小工具", layout="centered")
 st.title("🎧 Whisper 逐字稿小工具（連續進度＋ETA）")
@@ -38,11 +75,10 @@ with st.sidebar:
                               help="切小段可顯示持續進度與 ETA；60 秒較穩定。")
 
     st.markdown("---")
-    # ⛔ 一鍵關閉伺服器（會直接結束 Python 進程 → CMD 同步關閉）
+    # 保留手動關閉按鈕做為保險（立刻結束）
     if st.button("❌ 關閉伺服器（結束並關閉視窗）", use_container_width=True):
         st.warning("伺服器即將關閉…")
-        import time, os
-        time.sleep(0.2)  # 讓前端文字有機會刷新
+        time.sleep(0.2)
         os._exit(0)
 
     st.caption("提示：需先安裝 `ffmpeg`（含 `ffprobe`）。")
@@ -150,31 +186,30 @@ if uploaded is not None:
                 all_segments = []
                 offset = 0.0
 
-                # 速度估計：每 1 秒音訊大約需要多少秒處理（移動平均）
-                # 初始猜測：CPU 模式約 1.0~2.5；你若有 GPU 會更低（更快）。
-                sec_per_audio_sec = 1.5
-                alpha = 0.25  # 平滑係數（越大→更快貼近最新速度）
+                # 速度估計（移動平均）
+                sec_per_audio_sec = 1.5  # 初始猜測（CPU 約 1.0~2.5）
+                alpha = 0.25
 
                 start_all = time.monotonic()
                 done_chunks = 0
 
                 for idx, wav_path in enumerate(chunks, start=1):
-                    # 啟動背景轉檔
+                    # 背景轉檔
                     with ThreadPoolExecutor(max_workers=1) as ex:
                         fut: Future = ex.submit(transcribe_chunk, model, wav_path, language, temperature, word_timestamps)
 
-                        # 預估本段處理時間
+                        # 本段估計
                         this_aud = get_audio_duration_sec(wav_path) or float(chunk_seconds)
-                        est_this_wall = max(0.5, this_aud * sec_per_audio_sec)  # 至少 0.5 秒避免除以零
+                        est_this_wall = max(0.5, this_aud * sec_per_audio_sec)
                         t0 = time.monotonic()
 
-                        # 在這個 while 迴圈裡，fut 還沒完成前，每 0.2 秒持續更新條
+                        # fut 完成前，每 0.2 秒持續更新
                         while not fut.done():
                             elapsed = time.monotonic() - t0
-                            frac_this = max(0.0, min(1.0, elapsed / est_this_wall))  # 0~1
+                            frac_this = max(0.0, min(1.0, elapsed / est_this_wall))
                             overall_frac = (done_chunks + frac_this) / total_chunks
                             prog.progress(overall_frac, text=f"進度：{int(overall_frac*100)}%")
-                            # 估剩餘：用目前「每秒音訊所需秒數」 × 剩餘音訊長度
+
                             elapsed_all = time.monotonic() - start_all
                             remaining_audio = max(0.0, total_dur - (offset + min(this_aud, this_aud * frac_this)))
                             eta_sec = remaining_audio * sec_per_audio_sec
@@ -186,15 +221,15 @@ if uploaded is not None:
                             live_line.write("")
                             time.sleep(0.2)
 
-                        # 這段真的完成 → 取結果並「對齊」進度到段落邊界
+                        # 這段完成 → 取結果、對齊進度
                         (part, wall, aud_dur) = fut.result()
                         done_chunks += 1
                         overall_frac = done_chunks / total_chunks
                         prog.progress(overall_frac, text=f"進度：{int(overall_frac*100)}%")
 
-                        # 更新速度估計（移動平均）
+                        # 速度估計更新
                         if aud_dur > 0:
-                            current_ratio = wall / aud_dur  # 每 1 秒音訊需要幾秒處理
+                            current_ratio = wall / aud_dur
                             sec_per_audio_sec = (1 - alpha) * sec_per_audio_sec + alpha * current_ratio
 
                         # 累計文本與修正時間戳
@@ -243,4 +278,4 @@ else:
     st.info("請上傳音訊檔開始。")
 
 st.markdown("---")
-st.caption("⚠️ 持續進度與 ETA 係以分段處理＋速度估計得出；實際時間可能隨硬體/模型/音質變動。")
+st.caption("⚠️ 關掉最後一個瀏覽器分頁將自動關閉伺服器（與 CMD 視窗）。")
